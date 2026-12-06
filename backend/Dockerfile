@@ -33,6 +33,12 @@ COPY pyproject.toml uv.lock ./
 # Install dependencies using uv sync instead of uv pip install
 RUN uv sync --frozen --no-dev
 
+# Export the trained model to OpenVINO once at build time (~3.5x faster CPU inference than PyTorch).
+# Copied separately so this layer is only rebuilt when the model or export script changes.
+COPY settings.py export_model.py ./
+COPY trained_models/best_ppe_model.pt ./trained_models/
+RUN YOLO_CONFIG_DIR=/tmp/Ultralytics /app/.venv/bin/python export_model.py
+
 # -------------------------
 # Final Runtime Stage
 # -------------------------
@@ -67,6 +73,9 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 # Copy source code and set permissions
 COPY --chown=user:usergroup . .
+
+# Exported OpenVINO model from the build stage (picked up automatically by InferenceManager)
+COPY --from=builder --chown=user:usergroup /app/trained_models/best_ppe_model_openvino_model ./trained_models/best_ppe_model_openvino_model
 
 USER user
 
