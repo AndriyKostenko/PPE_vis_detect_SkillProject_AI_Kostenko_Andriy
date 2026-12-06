@@ -16,3 +16,4 @@ docker-compose*.yml
 Dockerfile*
 logs/*
 !logs/.gitkeep
+trained_models/*_openvino_model

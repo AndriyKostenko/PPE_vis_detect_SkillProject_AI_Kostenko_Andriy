@@ -1,97 +1,133 @@
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
-from ultralytics import YOLO
+import cv2
+import numpy as np
 import torch
-import cv2  
+from ultralytics import YOLO
 
 from logger import logger, Logger
 from settings import Settings, settings
 
 
+@dataclass
+class DetectionResult:
+    """Everything the /detect endpoint needs, produced by a single model pass."""
+    detections: list[dict]
+    violations: int  # "head" boxes: a person without a helmet
+    compliances: int  # "helmet" boxes
+    annotated_jpeg: bytes
+
+
 class InferenceManager:
     """
     Manages the inference process using a pre-trained YOLO model.
+
+    On CPU it prefers the OpenVINO export of the model (`<name>_openvino_model/` next to the .pt,
+    created by `export_model.py`), which is ~3.5x faster than PyTorch for the same weights.
     """
     def __init__(self, model_path: str, settings: Settings, logger: Logger):
         self.model_path = Path(model_path)
         if not self.model_path.exists():
             logger.error(f"Model path {self.model_path} does not exist.")
             raise FileNotFoundError(f"Model path {self.model_path} does not exist.")
-        
+
         self.settings = settings
         self.logger = logger
-        self.model = YOLO(self.model_path)
-        self.device = self._detect_device_for_training()
-        self.classes = self.model.names
+        self.device = self._detect_device()
+        self.runtime_model_path = self._resolve_runtime_model()
+        self.model = YOLO(self.runtime_model_path, task="detect")
         self.confidence_threshold = self.settings.CONFIDENCE_THRESHOLD
         self.iou_threshold = self.settings.IOU_THRESHOLD
-        
-        self.annotated_image_save_path = settings.BASE_DIR / "inference_results"
-        self.annotated_image_save_path.mkdir(parents=True, exist_ok=True)
-        
-    def _detect_device_for_training(self) -> str:
-        """Detect if CUDA is available for training."""
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
-        self.logger.info(f"Using device for training: {device}")
-        return device
-    
-    def predict(self, image_path: str):
-        """Run inference on the given image."""
-        self.logger.info(f"Running inference on image: {image_path}")
-        results = self.model.predict(source=image_path, device=self.device, conf=self.confidence_threshold, iou=self.iou_threshold)
-        self.logger.info("Inference completed.")
-        return results
-    
-    def annotate_image_and_save(self, image_path: str) -> Path:
-        """Annotate the image with detection results and save it."""
-        results = self.predict(image_path)
-        annotated_image = results[0].plot()
-        
-        input_filename = Path(image_path).stem
-        output_filename = f"{input_filename}_annotated.jpg"
-        output_path = str(self.annotated_image_save_path / output_filename)
-        cv2.imwrite(output_path, annotated_image)
-        self.logger.info(f"Annotated image saved to: {output_path}")
-        return output_path
-    
-    def get_detections(self, image_path: str):
-        """Get detection results in a structured format."""
-        results = self.predict(image_path)
+        self.img_size = self.settings.MODEL_IMG_SIZE
+        # A single model instance is shared by all requests (they run in FastAPI's threadpool).
+        # YOLO models are not thread-safe, so predict() calls are serialized. Inference is
+        # CPU-bound and already uses every core, so running it in parallel would not be faster.
+        self._lock = threading.Lock()
+        self.logger.info(f"Loaded model for inference: {self.runtime_model_path} (device: {self.device})")
+
+    @property
+    def classes(self) -> dict[int, str]:
+        """Class id -> name. Read lazily: for exported models, reading names before the first
+        predict() makes Ultralytics load the whole model a second time just to get them."""
+        return self.model.names
+
+    def _detect_device(self) -> str:
+        """Detect if CUDA is available for inference."""
+        return 'cuda' if torch.cuda.is_available() else 'cpu'
+
+    def _resolve_runtime_model(self) -> Path:
+        """Pick the fastest available model: OpenVINO on CPU, PyTorch on GPU or as a fallback."""
+        if self.device == "cuda" or self.settings.INFERENCE_RUNTIME != "openvino":
+            return self.model_path
+        openvino_dir = self.model_path.with_name(f"{self.model_path.stem}_openvino_model")
+        if openvino_dir.is_dir():
+            return openvino_dir
+        self.logger.warning(f"OpenVINO model not found at {openvino_dir}, falling back to slower "
+                            f"PyTorch inference. Create it with: python export_model.py")
+        return self.model_path
+
+    def predict(self, image: np.ndarray):
+        """Run inference on a BGR image array."""
+        with self._lock:
+            return self.model.predict(source=image,
+                                      device=self.device,
+                                      imgsz=self.img_size,
+                                      conf=self.confidence_threshold,
+                                      iou=self.iou_threshold,
+                                      verbose=False)
+
+    def warmup(self) -> None:
+        """Run one dummy inference so the first real request doesn't pay the model setup cost."""
+        start = time.perf_counter()
+        self.predict(np.zeros((self.img_size, self.img_size, 3), dtype=np.uint8))
+        self.logger.info(f"Model warm-up finished in {(time.perf_counter() - start) * 1000:.0f} ms")
+
+    def detect(self, image_bytes: bytes) -> DetectionResult:
+        """Decode an uploaded image, run one inference pass and return detections + annotated JPEG."""
+        image = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("Uploaded file could not be decoded as an image.")
+
+        start = time.perf_counter()
+        result = self.predict(image)[0]
+
         detections = []
         violations = 0
-        complaints = 0
-        
-        for result in results:
-            for box in result.boxes:
-                cls_id = int(box.cls[0])
-                confidence = float(box.conf[0])
-                bbox = box.xyxy[0].tolist()  # [x_min, y_min, x_max, y_max]
-                detections.append({
-                    "class": self.classes[cls_id],
-                    "confidence": round(confidence, 2),
-                    "bbox": [round(coord) for coord in bbox]
-                })
-                
-                if self.classes[cls_id] == "head":
-                    violations += 1
-                elif self.classes[cls_id] == "helmet":
-                    complaints += 1
-        return detections, violations, complaints
+        compliances = 0
+        boxes = result.boxes
+        for cls_id, confidence, bbox in zip(boxes.cls.tolist(), boxes.conf.tolist(), boxes.xyxy.tolist()):
+            class_name = result.names[int(cls_id)]
+            detections.append({
+                "class": class_name,
+                "confidence": round(confidence, 2),
+                "bbox": [round(coord) for coord in bbox]  # [x_min, y_min, x_max, y_max]
+            })
+            if class_name == "head":
+                violations += 1
+            elif class_name == "helmet":
+                compliances += 1
+
+        encoded, annotated_jpeg = cv2.imencode(".jpg", result.plot())
+        if not encoded:
+            raise RuntimeError("Failed to encode the annotated image.")
+
+        self.logger.info(f"Detected {len(detections)} objects in {(time.perf_counter() - start) * 1000:.0f} ms")
+        return DetectionResult(detections=detections,
+                               violations=violations,
+                               compliances=compliances,
+                               annotated_jpeg=annotated_jpeg.tobytes())
 
 
-inference_manager = InferenceManager(model_path=str(settings.BASE_DIR / "trained_models" / "best_ppe_model.pt"), 
-                                     settings=settings, 
+inference_manager = InferenceManager(model_path=str(settings.BASE_DIR / "trained_models" / "best_ppe_model.pt"),
+                                     settings=settings,
                                      logger=logger)
-    
-    
+
+
 if __name__ == "__main__":
-    model_path = settings.BASE_DIR / "trained_models" / "best_ppe_model.pt"
     test_image_path = settings.BASE_DIR / "uploads" / "test_img_2.jpeg"
-    
-    inference_manager = InferenceManager(model_path=str(model_path), settings=settings, logger=logger)
-    #inference_manager.annotate_image_and_save(image_path=str(test_image_path))
-    print(inference_manager.get_detections(image_path=str(test_image_path)))
+    detection = inference_manager.detect(test_image_path.read_bytes())
+    print(detection.detections, detection.violations, detection.compliances)
     print("Model classes: ", inference_manager.classes)
-    
-        

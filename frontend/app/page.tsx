@@ -26,6 +26,8 @@ interface Summary {
 
 
 export default function Home() {
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+
     const [activeSection, setActiveSection] = useState<"detection" | "reports">("detection");
     const [selectedFile, setSelectedFile] = useState<File | null>(null);
     const [responseData, setResponseData] = useState<DetectionResponse | null>(null);
@@ -49,17 +51,10 @@ export default function Home() {
         formData.append("file", selectedFile);
 
       try {
-            // Google cloud run endpoint
-            const response = await fetch(`https://ppe-vis-detect-skillproject-ai-kostenko-andriy-719002442049.northamerica-northeast2.run.app/api/v1/detect`, {
+            const response = await fetch(`${backendUrl}/api/v1/detect`, {
               method: "POST",
               body: formData,
             });
-
-
-            //const response = await fetch("http://localhost:8000/api/v1/detect", {
-            // method: "POST",
-            // body: formData,
-            // });
 
             if (!response.ok) {
                 const errorText = await response.text();
@@ -104,7 +99,7 @@ export default function Home() {
             //     },
             //     body: JSON.stringify(responseData),
             // })
-            const response = await fetch("https://ppe-vis-detect-skillproject-ai-kostenko-andriy-719002442049.northamerica-northeast2.run.app/api/v1/report", {
+            const response = await fetch(`${backendUrl}/api/v1/report`, {
                     method: "POST",
                     headers: {
                         "Content-Type": "application/json",
@@ -245,7 +240,7 @@ export default function Home() {
                             </div>
                             <div className="mt-4 flex flex-wrap gap-8 text-sm text-neutral-800">
                             <div>
-                                <span className="font-semibold">Сompliance:</span> {responseData.summary.helmet_count}
+                                <span className="font-semibold">Compliance:</span> {responseData.summary.helmet_count}
                             </div>
                             <div>
                                 <span className="font-semibold">Violations:</span> {responseData.summary.no_helmet_count}

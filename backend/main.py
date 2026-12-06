@@ -1,7 +1,9 @@
+from contextlib import asynccontextmanager
 from datetime import datetime
 
 import uvicorn
 from fastapi import FastAPI, Request, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from fastapi.exceptions import ResponseValidationError, RequestValidationError
@@ -11,10 +13,19 @@ from fastapi.staticfiles import StaticFiles
 from settings import settings
 from routes.detect_routes import detect_router
 from routes.report_routes import report_router
+from inference import inference_manager
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Warm up the model before serving, so the first /detect request isn't slower than the rest."""
+    await run_in_threadpool(inference_manager.warmup)
+    yield
 
 
 app = FastAPI(title="PPE Vision Detection App",
-              version="0.0.1")
+              version="0.0.1",
+              lifespan=lifespan)
 
 
 @app.get("/health", tags=["Health Check"])

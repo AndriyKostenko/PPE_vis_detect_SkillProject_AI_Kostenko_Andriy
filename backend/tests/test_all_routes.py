@@ -12,6 +12,7 @@ import asyncio
 
 from main import app
 import routes.detect_routes as detect_routes
+from inference import DetectionResult
 from schemas.detect_schemas import DetectionSchema
 
 # marking with package to use same event_loop() for all tests in package
@@ -23,13 +24,14 @@ def mock_inference_manager(monkeypatch):
     # Mock inference_manager methods if used in routes
     try:
         mock = MagicMock()
-        mock.annotate_image_and_save.return_value = "/tmp/fake_annotated.png"
-        mock.get_detections.return_value = (
-            [
+        mock.detect.return_value = DetectionResult(
+            detections=[
                 {"class": "helmet", "confidence": 0.99, "bbox": [1, 2, 3, 4]},
                 {"class": "helmet", "confidence": 0.98, "bbox": [5, 6, 7, 8]},
             ],
-            1, 2
+            violations=1,
+            compliances=2,
+            annotated_jpeg=b"fakeimage",
         )
         monkeypatch.setattr(detect_routes, "inference_manager", mock)
     except ImportError:

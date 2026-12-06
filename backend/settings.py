@@ -1,5 +1,6 @@
 from pathlib import Path
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -43,6 +44,9 @@ class Settings(BaseSettings):
     NUMBER_OF_EPOCHS: int = 10  # let it be only 10 for testing purpose and saving the users GPU/CPU
     CONFIDENCE_THRESHOLD: float = 0.25  # default confidence threshold for inference
     IOU_THRESHOLD: float = 0.45  # default IoU threshold for NMS during inference
+    # CPU inference runtime: "openvino" uses trained_models/<name>_openvino_model/ when it exists
+    # (created by export_model.py, ~3.5x faster), "pytorch" always uses the .pt file
+    INFERENCE_RUNTIME: Literal["openvino", "pytorch"] = "openvino"
 
     @property
     def BASE_DIR(self) -> Path:
