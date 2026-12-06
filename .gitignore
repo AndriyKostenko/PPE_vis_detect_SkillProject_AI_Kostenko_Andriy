@@ -40,6 +40,8 @@ ENV/
 env.bak/
 venv.bak/
 .env
+.env.local
+.env.*
 backend/venv
 backend/.venv
 
